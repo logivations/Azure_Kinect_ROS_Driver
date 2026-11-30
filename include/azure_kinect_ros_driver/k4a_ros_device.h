@@ -68,6 +68,8 @@ class K4AROSDevice : public rclcpp::Node
 
   k4a_result_t getRbgFrame(const k4a::capture& capture, sensor_msgs::msg::Image::UniquePtr& rgb_frame, bool rectified);
   k4a_result_t getJpegRgbFrame(const k4a::capture& capture, std::shared_ptr<sensor_msgs::msg::CompressedImage>& jpeg_image);
+  // Replaces the MJPEG colour image of the capture by its BGRA decode (decode_color_in_driver). False if it fails.
+  bool decodeColorInDriver(k4a::capture& capture);
 
   k4a_result_t getIrFrame(const k4a::capture& capture, std::shared_ptr<sensor_msgs::msg::Image>& ir_image);
 

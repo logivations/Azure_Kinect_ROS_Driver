@@ -104,8 +104,12 @@ include(Installk4a)
 ##################################
 include_directories(include)
 
+find_package(JPEG REQUIRED)
+target_include_directories(${PROJECT_NAME}_node PRIVATE ${JPEG_INCLUDE_DIRS})
+
 target_link_libraries(${PROJECT_NAME}_node
   ${K4A_LIBS}
+  ${JPEG_LIBRARIES}
 )
 
 rclcpp_components_register_nodes(${PROJECT_NAME}_node "K4AROSDevice")

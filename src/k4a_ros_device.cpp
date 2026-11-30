@@ -82,6 +82,7 @@ K4AROSDevice::K4AROSDevice(const rclcpp::NodeOptions & options)
   this->declare_parameter("reset_device_interval", rclcpp::ParameterValue(0));
   this->declare_parameter("point_cloud_downsample_factor", rclcpp::ParameterValue(1));
   this->declare_parameter("point_cloud_max_range", rclcpp::ParameterValue(0.0f));
+  this->declare_parameter("publish_fps", rclcpp::ParameterValue(0));
 
   // Collect ROS parameters from the param server or from the command line
 #define LIST_ENTRY(param_variable, param_help_string, param_type, param_default_val) \
@@ -1110,6 +1111,18 @@ void K4AROSDevice::framePublisherThread()
   unsigned int skipped_captures = 0;
   auto last_skip_log_time = std::chrono::steady_clock::time_point{};
 
+  // Publish decimation: the camera runs at fps, we publish at publish_fps. A frame is published once a publish
+  // period (minus half a camera period, against jitter) has passed on the device clock since the last published one.
+  const bool decimate = params_.publish_fps > 0 && params_.publish_fps < params_.fps;
+  const std::chrono::microseconds publish_threshold =
+      decimate ? std::chrono::microseconds(1000000 / params_.publish_fps - 500000 / params_.fps)
+               : std::chrono::microseconds(0);
+  std::chrono::microseconds last_published_device_ts{ -1 };
+  if (decimate)
+  {
+    RCLCPP_INFO(this->get_logger(), "Camera at %d fps, publishing at %d fps", params_.fps, params_.publish_fps);
+  }
+
   while (running_ && rclcpp::ok())
   {
     if (k4a_device_)
@@ -1199,6 +1212,18 @@ void K4AROSDevice::framePublisherThread()
       }
       count_not_get_capture_ = 0;
       waitTime = regularFrameWaitTime;
+
+      if (decimate)
+      {
+        const std::chrono::microseconds device_ts = getCaptureTimestamp(capture);
+        // device_ts < last: the device was recreated and its clock restarted
+        if (last_published_device_ts.count() >= 0 && device_ts >= last_published_device_ts &&
+            device_ts - last_published_device_ts < publish_threshold)
+        {
+          continue;
+        }
+        last_published_device_ts = device_ts;
+      }
     }
     else if (k4a_playback_handle_)
     {

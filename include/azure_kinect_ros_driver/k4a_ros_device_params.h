@@ -91,7 +91,12 @@
   LIST_ENTRY(point_cloud_max_range,                                                                                    \
              "Maximum range in meters for the point cloud. Points beyond this distance are dropped. "                  \
              "Set to 0.0 to disable.",                                                                                 \
-             float, 0.0f)
+             float, 0.0f)                                                                                              \
+  LIST_ENTRY(publish_fps,                                                                                              \
+             "Rate at which captures are processed and published, below the camera fps. The camera runs at fps "      \
+             "(shorter colour readout, lower latency) and only the newest capture per publish period is published. "  \
+             "0 = publish every capture.",                                                                             \
+             int, 0)
 
 class K4AROSDeviceParams : public rclcpp::Node
 {

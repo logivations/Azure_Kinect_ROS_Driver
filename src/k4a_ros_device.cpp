@@ -9,6 +9,9 @@
 //
 #include <thread>
 #include <iomanip>
+#include <csetjmp>
+#include <cstdio>
+#include <jpeglib.h>
 #include <unordered_map>
 #include <cstdlib>
 
@@ -82,6 +85,8 @@ K4AROSDevice::K4AROSDevice(const rclcpp::NodeOptions & options)
   this->declare_parameter("reset_device_interval", rclcpp::ParameterValue(0));
   this->declare_parameter("point_cloud_downsample_factor", rclcpp::ParameterValue(1));
   this->declare_parameter("point_cloud_max_range", rclcpp::ParameterValue(0.0f));
+  this->declare_parameter("publish_fps", rclcpp::ParameterValue(0));
+  this->declare_parameter("decode_color_in_driver", rclcpp::ParameterValue(false));
 
   // Collect ROS parameters from the param server or from the command line
 #define LIST_ENTRY(param_variable, param_help_string, param_type, param_default_val) \
@@ -696,6 +701,98 @@ k4a_result_t K4AROSDevice::renderIrToROS(std::shared_ptr<sensor_msgs::msg::Image
   return K4A_RESULT_SUCCEEDED;
 }
 
+namespace
+{
+struct JpegErrorManager
+{
+  jpeg_error_mgr pub;
+  jmp_buf jump;
+  char message[JMSG_LENGTH_MAX];
+};
+
+void jpegErrorExit(j_common_ptr cinfo)
+{
+  auto* err = reinterpret_cast<JpegErrorManager*>(cinfo->err);
+  (*cinfo->err->format_message)(cinfo, err->message);
+  longjmp(err->jump, 1);
+}
+
+void jpegIgnoreMessage(j_common_ptr, int)
+{
+}
+
+// MJPEG -> BGRA like the SDK does it (tjDecompress2 with TJPF_BGRA, TJFLAG_FASTDCT | TJFLAG_FASTUPSAMPLE), through the
+// libjpeg-turbo libjpeg API. Plain C on purpose: errors longjmp out of libjpeg.
+bool decodeMjpegToBgra(const uint8_t* in, size_t in_size, uint8_t* out, int width, int height, int stride, char* error,
+                       size_t error_size)
+{
+  jpeg_decompress_struct cinfo;
+  JpegErrorManager jerr;
+  cinfo.err = jpeg_std_error(&jerr.pub);
+  jerr.pub.error_exit = jpegErrorExit;
+  jerr.pub.emit_message = jpegIgnoreMessage;
+  jpeg_create_decompress(&cinfo);
+  if (setjmp(jerr.jump))
+  {
+    snprintf(error, error_size, "%s", jerr.message);
+    jpeg_destroy_decompress(&cinfo);
+    return false;
+  }
+  jpeg_mem_src(&cinfo, const_cast<unsigned char*>(in), in_size);
+  jpeg_read_header(&cinfo, TRUE);
+  if (static_cast<int>(cinfo.image_width) != width || static_cast<int>(cinfo.image_height) != height)
+  {
+    snprintf(error, error_size, "MJPEG is %ux%u, expected %dx%d", cinfo.image_width, cinfo.image_height, width, height);
+    jpeg_destroy_decompress(&cinfo);
+    return false;
+  }
+  cinfo.out_color_space = JCS_EXT_BGRA;
+  cinfo.dct_method = JDCT_IFAST;
+  cinfo.do_fancy_upsampling = FALSE;
+  jpeg_start_decompress(&cinfo);
+  while (cinfo.output_scanline < cinfo.output_height)
+  {
+    JSAMPROW rows[16];
+    JDIMENSION n = 0;
+    for (; n < 16 && cinfo.output_scanline + n < cinfo.output_height; n++)
+    {
+      rows[n] = out + static_cast<size_t>(cinfo.output_scanline + n) * stride;
+    }
+    jpeg_read_scanlines(&cinfo, rows, n);
+  }
+  jpeg_finish_decompress(&cinfo);
+  jpeg_destroy_decompress(&cinfo);
+  return true;
+}
+}  // namespace
+
+bool K4AROSDevice::decodeColorInDriver(k4a::capture& capture)
+{
+  k4a::image mjpeg = capture.get_color_image();
+  if (!mjpeg || mjpeg.get_format() != K4A_IMAGE_FORMAT_COLOR_MJPG)
+  {
+    return true;
+  }
+  const int width = mjpeg.get_width_pixels();
+  const int height = mjpeg.get_height_pixels();
+  k4a::image bgra = k4a::image::create(K4A_IMAGE_FORMAT_COLOR_BGRA32, width, height, width * 4);
+  char error[JMSG_LENGTH_MAX + 64];
+  if (!decodeMjpegToBgra(mjpeg.get_buffer(), mjpeg.get_size(), bgra.get_buffer(), width, height, width * 4, error,
+                         sizeof(error)))
+  {
+    RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 10000, "MJPEG decode failed, dropping capture: %s",
+                         error);
+    return false;
+  }
+  bgra.set_timestamp(mjpeg.get_device_timestamp());
+  k4a_image_set_system_timestamp_nsec(bgra.handle(), static_cast<uint64_t>(mjpeg.get_system_timestamp().count()));
+  bgra.set_exposure_time(mjpeg.get_exposure());
+  bgra.set_white_balance(mjpeg.get_white_balance());
+  bgra.set_iso_speed(mjpeg.get_iso_speed());
+  capture.set_color_image(bgra);
+  return true;
+}
+
 k4a_result_t K4AROSDevice::getJpegRgbFrame(const k4a::capture& capture, std::shared_ptr<sensor_msgs::msg::CompressedImage>& jpeg_image)
 {
   k4a::image k4a_jpeg_frame = capture.get_color_image();
@@ -1110,6 +1207,18 @@ void K4AROSDevice::framePublisherThread()
   unsigned int skipped_captures = 0;
   auto last_skip_log_time = std::chrono::steady_clock::time_point{};
 
+  // Publish decimation: the camera runs at fps, we publish at publish_fps. A frame is published once a publish
+  // period (minus half a camera period, against jitter) has passed on the device clock since the last published one.
+  const bool decimate = params_.publish_fps > 0 && params_.publish_fps < params_.fps;
+  const std::chrono::microseconds publish_threshold =
+      decimate ? std::chrono::microseconds(1000000 / params_.publish_fps - 500000 / params_.fps)
+               : std::chrono::microseconds(0);
+  std::chrono::microseconds last_published_device_ts{ -1 };
+  if (decimate)
+  {
+    RCLCPP_INFO(this->get_logger(), "Camera at %d fps, publishing at %d fps", params_.fps, params_.publish_fps);
+  }
+
   while (running_ && rclcpp::ok())
   {
     if (k4a_device_)
@@ -1199,6 +1308,18 @@ void K4AROSDevice::framePublisherThread()
       }
       count_not_get_capture_ = 0;
       waitTime = regularFrameWaitTime;
+
+      if (decimate)
+      {
+        const std::chrono::microseconds device_ts = getCaptureTimestamp(capture);
+        // device_ts < last: the device was recreated and its clock restarted
+        if (last_published_device_ts.count() >= 0 && device_ts >= last_published_device_ts &&
+            device_ts - last_published_device_ts < publish_threshold)
+        {
+          continue;
+        }
+        last_published_device_ts = device_ts;
+      }
     }
     else if (k4a_playback_handle_)
     {
@@ -1346,6 +1467,12 @@ void K4AROSDevice::framePublisherThread()
         }
 #endif
       }
+    }
+
+    // Decoded only now, after the depth outputs are out, so that depth does not wait for the colour decode
+    if (k4a_device_ && params_.decode_color_in_driver && !decodeColorInDriver(capture))
+    {
+      continue;  // drops the colour outputs and the point cloud of this capture
     }
 
     if (params_.color_enabled)

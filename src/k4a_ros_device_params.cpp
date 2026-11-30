@@ -59,6 +59,12 @@ k4a_result_t K4AROSDeviceParams::GetDeviceConfig(k4a_device_configuration_t* con
     {
       configuration->color_format = K4A_IMAGE_FORMAT_COLOR_MJPG;
     }
+    else if (color_format == "bgra" && decode_color_in_driver)
+    {
+      // The driver decodes MJPEG to BGRA itself, only for the published captures (decodeColorInDriver)
+      RCLCPP_INFO_STREAM(this->get_logger(), "Decoding the MJPEG colour stream in the driver");
+      configuration->color_format = K4A_IMAGE_FORMAT_COLOR_MJPG;
+    }
     else if (color_format == "bgra")
     {
       configuration->color_format = K4A_IMAGE_FORMAT_COLOR_BGRA32;

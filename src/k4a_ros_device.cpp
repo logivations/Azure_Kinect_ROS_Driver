@@ -1107,6 +1107,9 @@ void K4AROSDevice::framePublisherThread()
   const std::chrono::milliseconds regularFrameWaitTime = std::chrono::milliseconds(1000 * 5 / params_.fps);
   std::chrono::milliseconds waitTime = firstFrameWaitTime;
 
+  unsigned int skipped_captures = 0;
+  auto last_skip_log_time = std::chrono::steady_clock::time_point{};
+
   while (running_ && rclcpp::ok())
   {
     if (k4a_device_)
@@ -1160,6 +1163,28 @@ void K4AROSDevice::framePublisherThread()
         count_not_get_capture_++;
         continue;
       }
+
+      // Publish the newest capture, not the oldest queued one. The SDK queues up to 7 synchronized
+      // captures (1.4 s at 5 fps). Taking one capture per cycle never drains captures that queued
+      // while an iteration took longer than a frame period (start-up, CPU load), so every frame was
+      // published that much too late for the rest of the run, while the IMU stayed on time.
+      k4a::capture newer_capture;
+      while (k4a_device_.get_capture(&newer_capture, std::chrono::milliseconds(0)))
+      {
+        capture = std::move(newer_capture);
+        skipped_captures++;
+      }
+      if (skipped_captures > 0)
+      {
+        auto now = std::chrono::steady_clock::now();
+        if (now - last_skip_log_time >= std::chrono::seconds(10))
+        {
+          RCLCPP_WARN(this->get_logger(), "Skipped %u queued capture(s) to publish the newest one", skipped_captures);
+          skipped_captures = 0;
+          last_skip_log_time = now;
+        }
+      }
+
       if (params_.depth_enabled)
       {
         // Update the timestamp offset based on the difference between the system timestamp (i.e., arrival at USB bus)
@@ -1449,7 +1474,13 @@ void K4AROSDevice::framePublisherThread()
       }
     }
 
-    loop_rate.sleep();
+    // A live device paces this loop itself: get_capture() blocks until the next capture arrives.
+    // A fixed-rate sleep on top of that is not phase-locked to the camera and kept every frame
+    // waiting in the SDK queue for up to one frame period.
+    if (!k4a_device_)
+    {
+      loop_rate.sleep();
+    }
   }
 }
 

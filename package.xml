@@ -27,6 +27,7 @@
   <depend>angles</depend>
   <depend>cv_bridge</depend>
   <depend>K4A</depend>
+  <depend>libjpeg</depend>
   <depend>diagnostic_updater</depend>
   <depend>diagnostic_msgs</depend>
 

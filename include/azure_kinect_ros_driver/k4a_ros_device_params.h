@@ -80,7 +80,27 @@
               int, 0)                                                                                                  \
   LIST_ENTRY(subordinate_delay_off_master_usec,                                                                        \
               "Delay subordinate camera off master camera by specified amount in usec.",                               \
-              int, 0)
+              int, 0)                                                                                                  \
+  LIST_ENTRY(reset_device_interval,                                                                                    \
+              "Interval in seconds to periodically reset and recreate the device. Set to 0 to disable.",               \
+              int, 0)                                                                                                  \
+  LIST_ENTRY(point_cloud_downsample_factor,                                                                            \
+             "Downsample factor for the point cloud. 1 = full resolution, 2 = half in each dimension (1/4 points), "  \
+             "etc.",                                                                                                   \
+             int, 1)                                                                                                   \
+  LIST_ENTRY(point_cloud_max_range,                                                                                    \
+             "Maximum range in meters for the point cloud. Points beyond this distance are dropped. "                  \
+             "Set to 0.0 to disable.",                                                                                 \
+             float, 0.0f)                                                                                              \
+  LIST_ENTRY(publish_fps,                                                                                              \
+             "Rate at which captures are processed and published, below the camera fps. The camera runs at fps "      \
+             "(shorter colour readout, lower latency) and only the newest capture per publish period is published. "  \
+             "0 = publish every capture.",                                                                             \
+             int, 0)                                                                                                   \
+  LIST_ENTRY(decode_color_in_driver,                                                                                   \
+             "With color_format bgra: take MJPEG from the camera and decode it in the driver, only for the captures "  \
+             "that are published, instead of the SDK decoding every frame. Saves CPU with publish_fps < fps.",        \
+             bool, false)
 
 class K4AROSDeviceParams : public rclcpp::Node
 {

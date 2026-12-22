@@ -192,44 +192,16 @@ K4AROSDevice::K4AROSDevice(const rclcpp::NodeOptions & options)
       RCLCPP_WARN_EXPRESSION(this->get_logger(),k4a_device_count > 1, "Multiple sensors connected! Picking first sensor.");
     }
 
-    for (uint32_t i = 0; i < k4a_device_count; i++)
-    {
-      k4a::device device;
-      try
-      {
-        device = k4a::device::open(i);
-      }
-      catch (exception const&)
-      {
-        RCLCPP_ERROR_STREAM(this->get_logger(),"Failed to open K4A device at index " << i);
-        continue;
-      }
+    k4a_device_ = openDevice();
+  }
 
-      RCLCPP_INFO_STREAM(this->get_logger(),"K4A[" << i << "] : " << device.get_serialnum());
-
-      // Try to match serial number
-      if (params_.sensor_sn != "")
-      {
-        if (device.get_serialnum() == params_.sensor_sn)
-        {
-          k4a_device_ = std::move(device);
-          break;
-        }
-      }
-      // Pick the first device
-      else if (i == 0)
-      {
-        k4a_device_ = std::move(device);
-        break;
-      }
-    }
-
-    if (!k4a_device_)
-    {
-      RCLCPP_ERROR(this->get_logger(),"Failed to open a K4A device. Cannot continue.");
-      return;
-    }
-
+  if (!k4a_playback_handle_ && !k4a_device_)
+  {
+    // e.g. the USB driver is being restarted: the frame publisher thread opens it once it is there
+    deviceFailed("no device to open");
+  }
+  else if (k4a_device_)
+  {
     RCLCPP_INFO_STREAM(this->get_logger(),"K4A Serial Number: " << k4a_device_.get_serialnum());
 
     k4a_hardware_version_t version_info = k4a_device_.get_version();
@@ -324,18 +296,27 @@ K4AROSDevice::~K4AROSDevice()
 
   // Join the publisher thread
   RCLCPP_INFO(this->get_logger(),"Joining camera publisher thread");
-  frame_publisher_thread_.join();
+  if (frame_publisher_thread_.joinable())
+  {
+    frame_publisher_thread_.join();
+  }
   RCLCPP_INFO(this->get_logger(),"Camera publisher thread joined");
 
   // Join the publisher thread
   RCLCPP_INFO(this->get_logger(),"Joining IMU publisher thread");
-  imu_publisher_thread_.join();
+  if (imu_publisher_thread_.joinable())
+  {
+    imu_publisher_thread_.join();
+  }
   RCLCPP_INFO(this->get_logger(),"IMU publisher thread joined");
 
   stop_thread_diagnostics_ = true;
   // Join the diagnostics thread
   RCLCPP_INFO(this->get_logger(),"Joining diagnostics thread");
-  update_diagnostics_thread_.join();
+  if (update_diagnostics_thread_.joinable())
+  {
+    update_diagnostics_thread_.join();
+  }
   RCLCPP_INFO(this->get_logger(),"Diagnostics thread joined");
   stop_thread_diagnostics_ = false;
 
@@ -357,7 +338,19 @@ K4AROSDevice::~K4AROSDevice()
 
 void K4AROSDevice::startDiagnosticsUpdaterThread()
 {
-    std::string serial_no = k4a_device_.get_serialnum();
+    std::string serial_no = "unknown";
+    try
+    {
+      std::lock_guard<std::mutex> lock(k4a_device_mutex_);
+      if (k4a_device_)
+      {
+        serial_no = k4a_device_.get_serialnum();
+      }
+    }
+    catch (const std::exception& e)
+    {
+      RCLCPP_WARN(this->get_logger(), "Failed to read the serial number: %s", e.what());
+    }
     rclcpp::Rate timer(0.5);
 
        auto  _diagnostics_updater = std::make_shared<diagnostic_updater::Updater>(this);
@@ -367,12 +360,12 @@ void K4AROSDevice::startDiagnosticsUpdaterThread()
         _diagnostics_updater->add("Kinect Camera Status", [this](diagnostic_updater::DiagnosticStatusWrapper& status)
         {
 
-          if(running_){
+          if(running_ && !device_lost_){
           status.summary(diagnostic_msgs::msg::DiagnosticStatus::OK, "Kinetic camera is connected");
          
           }else{
              status.summary(
-                diagnostic_msgs::msg::DiagnosticStatus::ERROR, "Kinect Camera is not connected");
+                diagnostic_msgs::msg::DiagnosticStatus::ERROR, "Kinect Camera is not connected, trying to reconnect");
 
           }
         
@@ -404,8 +397,18 @@ k4a_result_t K4AROSDevice::startCameras()
 
     // Now that we have a proposed camera configuration, we can
     // initialize the class which will take care of device calibration information
-    calibration_data_.initialize(k4a_device_, k4a_configuration.depth_mode, k4a_configuration.color_resolution,
-                                 params_);
+    try
+    {
+      calibration_data_.initialize(k4a_device_, k4a_configuration.depth_mode, k4a_configuration.color_resolution,
+                                   params_);
+      RCLCPP_INFO_STREAM(this->get_logger(),"STARTING CAMERAS");
+      k4a_device_.start_cameras(&k4a_configuration);
+    }
+    catch (const std::exception& e)
+    {
+      reset_before_reconnect_ = true;
+      deviceFailed(e.what());
+    }
   }
   else if (k4a_playback_handle_)
   {
@@ -422,12 +425,6 @@ k4a_result_t K4AROSDevice::startCameras()
   }
 #endif
 
-  if (k4a_device_)
-  {
-    RCLCPP_INFO_STREAM(this->get_logger(),"STARTING CAMERAS");
-    k4a_device_.start_cameras(&k4a_configuration);
-  }
-
   // Cannot assume the device timestamp begins increasing upon starting the cameras.
   // If we set the time base here, depending on the machine performance, the new timestamp
   // would lag the value of ros::Time::now() by at least 0.5 secs which is much larger than
@@ -439,6 +436,20 @@ k4a_result_t K4AROSDevice::startCameras()
 
   // Initialize the last device reset time for periodic reset feature
   last_device_reset_time_ = std::chrono::steady_clock::now();
+
+  if (k4a_device_ && !device_lost_)
+  {
+    // Before the frame publisher thread runs: that one may replace the device
+    try
+    {
+      RCLCPP_INFO_STREAM(this->get_logger(),"STARTING IMU");
+      k4a_device_.start_imu();
+    }
+    catch (const std::exception& e)
+    {
+      deviceFailed(e.what());
+    }
+  }
 
   // Start the thread that will update diagnostics
   update_diagnostics_thread_ = thread(&K4AROSDevice::startDiagnosticsUpdaterThread, this);
@@ -454,12 +465,6 @@ k4a_result_t K4AROSDevice::startCameras()
 
 k4a_result_t K4AROSDevice::startImu()
 {
-  if (k4a_device_)
-  {
-    RCLCPP_INFO_STREAM(this->get_logger(),"STARTING IMU");
-    k4a_device_.start_imu();
-  }
-
   // Start the IMU publisher thread
   imu_publisher_thread_ = thread(&K4AROSDevice::imuPublisherThread, this);
   
@@ -485,136 +490,124 @@ void K4AROSDevice::stopImu()
   }
 }
 
-bool K4AROSDevice::recreateDevice()
+k4a::device K4AROSDevice::openDevice()
 {
-  RCLCPP_WARN(this->get_logger(), "Attempting to recreate K4A device...");
-
-  // Signal other threads to pause device access
-  device_recreating_ = true;
-
-  // Give other threads time to see the flag and stop accessing the device
-  std::this_thread::sleep_for(std::chrono::milliseconds(100));
-
-  // Stop and close the current device
-  try
-  {
-    if (k4a_device_)
-    {
-      RCLCPP_INFO(this->get_logger(), "Stopping cameras on current device...");
-      k4a_device_.stop_cameras();
-      k4a_device_.stop_imu();
-      k4a_device_.close();
-      k4a_device_ = nullptr;
-    }
-  }
-  catch (const std::exception& e)
-  {
-    RCLCPP_WARN(this->get_logger(), "Exception while closing device: %s", e.what());
-  }
-
-  // Reset the device using AzureKinectFirmwareTool
-  RCLCPP_INFO(this->get_logger(), "Resetting device using AzureKinectFirmwareTool...");
-  int reset_result = std::system("AzureKinectFirmwareTool -Reset");
-  if (reset_result == 0)
-  {
-    RCLCPP_INFO(this->get_logger(), "Device reset successful");
-  }
-  else
-  {
-    RCLCPP_WARN(this->get_logger(), "Device reset returned %d, continuing with device recreation...", reset_result);
-  }
-
-  // Wait for the device to re-enumerate after reset
-  std::this_thread::sleep_for(std::chrono::seconds(3));
-
-  // Try to reopen the device
-  uint32_t k4a_device_count = k4a::device::get_installed_count();
-  if (k4a_device_count == 0)
-  {
-    RCLCPP_ERROR(this->get_logger(), "No K4A devices found during recreation");
-    device_recreating_ = false;
-    return false;
-  }
-
-  for (uint32_t i = 0; i < k4a_device_count; i++)
+  const uint32_t count = k4a::device::get_installed_count();
+  for (uint32_t i = 0; i < count; i++)
   {
     try
     {
       k4a::device device = k4a::device::open(i);
-
-      // Match by serial number if specified
-      if (params_.sensor_sn != "")
+      const std::string serial = device.get_serialnum();
+      RCLCPP_INFO(this->get_logger(), "K4A[%u] : %s", i, serial.c_str());
+      if (params_.sensor_sn == "" || serial == params_.sensor_sn)
       {
-        if (device.get_serialnum() == params_.sensor_sn)
-        {
-          k4a_device_ = std::move(device);
-          break;
-        }
-      }
-      else if (i == 0)
-      {
-        k4a_device_ = std::move(device);
-        break;
+        return device;
       }
     }
     catch (const std::exception& e)
     {
-      RCLCPP_ERROR(this->get_logger(), "Failed to open K4A device at index %d: %s", i, e.what());
-      continue;
+      RCLCPP_ERROR(this->get_logger(), "Failed to open K4A device at index %u: %s", i, e.what());
+    }
+  }
+  return k4a::device();
+}
+
+void K4AROSDevice::deviceFailed(const char* what)
+{
+  if (!device_lost_.exchange(true))
+  {
+    RCLCPP_ERROR(this->get_logger(), "Kinect failed: %s. Reconnecting it.", what);
+  }
+}
+
+void K4AROSDevice::interruptibleSleep(std::chrono::milliseconds duration)
+{
+  const auto end = std::chrono::steady_clock::now() + duration;
+  while (running_ && rclcpp::ok() && std::chrono::steady_clock::now() < end)
+  {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+}
+
+bool K4AROSDevice::reconnectDevice()
+{
+  const auto start = std::chrono::steady_clock::now();
+  while (running_ && rclcpp::ok())
+  {
+    if (recreateDevice(reset_before_reconnect_))
+    {
+      const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
+      RCLCPP_INFO(this->get_logger(), "Kinect reconnected after %.1f s", elapsed.count());
+      reset_before_reconnect_ = false;
+      device_lost_ = false;
+      return true;
+    }
+    interruptibleSleep(std::chrono::seconds(1));
+  }
+  return false;
+}
+
+bool K4AROSDevice::recreateDevice(bool reset)
+{
+  {
+    std::lock_guard<std::mutex> lock(k4a_device_mutex_);
+    if (k4a_device_)
+    {
+      RCLCPP_INFO(this->get_logger(), "Closing the Kinect");
+      // none of them throws; they also release a device that is gone from USB
+      k4a_device_.stop_cameras();
+      k4a_device_.stop_imu();
+      k4a_device_.close();
     }
   }
 
-  if (!k4a_device_)
+  if (k4a::device::get_installed_count() == 0)
   {
-    RCLCPP_ERROR(this->get_logger(), "Failed to reopen K4A device");
-    device_recreating_ = false;
+    RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 10000, "No Kinect on USB, waiting for it");
     return false;
   }
 
-  RCLCPP_INFO(this->get_logger(), "K4A device reopened: %s", k4a_device_.get_serialnum().c_str());
-
-  // Restart the cameras with the same configuration
-  k4a_device_configuration_t k4a_configuration = K4A_DEVICE_CONFIG_INIT_DISABLE_ALL;
-  k4a_result_t result = params_.GetDeviceConfig(&k4a_configuration);
-  if (result != K4A_RESULT_SUCCEEDED)
+  if (reset)
   {
-    RCLCPP_ERROR(this->get_logger(), "Failed to generate device configuration during recreation");
-    device_recreating_ = false;
-    return false;
+    RCLCPP_INFO(this->get_logger(), "Resetting device using AzureKinectFirmwareTool...");
+    const int reset_result = std::system("AzureKinectFirmwareTool -Reset");
+    if (reset_result != 0)
+    {
+      RCLCPP_WARN(this->get_logger(), "Device reset returned %d, continuing with device recreation...", reset_result);
+    }
+    // Wait for the device to re-enumerate after reset
+    interruptibleSleep(std::chrono::seconds(3));
   }
 
-  // Reinitialize calibration data
-  calibration_data_.initialize(k4a_device_, k4a_configuration.depth_mode, k4a_configuration.color_resolution, params_);
-
-  // Start cameras
+  std::lock_guard<std::mutex> lock(k4a_device_mutex_);
   try
   {
+    k4a_device_configuration_t k4a_configuration = K4A_DEVICE_CONFIG_INIT_DISABLE_ALL;
+    if (params_.GetDeviceConfig(&k4a_configuration) != K4A_RESULT_SUCCEEDED)
+    {
+      RCLCPP_ERROR(this->get_logger(), "Failed to generate device configuration during recreation");
+      return false;
+    }
+    k4a_device_ = openDevice();
+    if (!k4a_device_)
+    {
+      reset_before_reconnect_ = true;
+      return false;
+    }
+    calibration_data_.initialize(k4a_device_, k4a_configuration.depth_mode, k4a_configuration.color_resolution, params_);
+    // The clock of the device restarted
+    device_to_realtime_offset_ = std::chrono::nanoseconds(0);
     k4a_device_.start_cameras(&k4a_configuration);
-    RCLCPP_INFO(this->get_logger(), "Cameras restarted successfully");
+    k4a_device_.start_imu();
   }
   catch (const std::exception& e)
   {
-    RCLCPP_ERROR(this->get_logger(), "Failed to restart cameras: %s", e.what());
-    device_recreating_ = false;
+    RCLCPP_ERROR(this->get_logger(), "Failed to restart the Kinect: %s", e.what());
+    k4a_device_.close();
+    reset_before_reconnect_ = true;
     return false;
   }
-
-  // Restart IMU
-  try
-  {
-    k4a_device_.start_imu();
-    RCLCPP_INFO(this->get_logger(), "IMU restarted successfully");
-  }
-  catch (const std::exception& e)
-  {
-    RCLCPP_WARN(this->get_logger(), "Failed to restart IMU: %s", e.what());
-  }
-
-  RCLCPP_INFO(this->get_logger(), "K4A device recreation completed successfully");
-
-  // Signal other threads that device is ready
-  device_recreating_ = false;
-
   return true;
 }
 
@@ -1194,11 +1187,17 @@ void K4AROSDevice::framePublisherThread()
 
   k4a::capture capture;
 
-  calibration_data_.getDepthCameraInfo(depth_raw_camera_info);
-  calibration_data_.getRgbCameraInfo(rgb_raw_camera_info);
-  calibration_data_.getDepthCameraInfo(rgb_rect_camera_info);
-  calibration_data_.getRgbCameraInfo(depth_rect_camera_info);
-  calibration_data_.getDepthCameraInfo(ir_raw_camera_info);
+  const auto read_camera_infos = [&]() {
+    calibration_data_.getDepthCameraInfo(depth_raw_camera_info);
+    calibration_data_.getRgbCameraInfo(rgb_raw_camera_info);
+    calibration_data_.getDepthCameraInfo(rgb_rect_camera_info);
+    calibration_data_.getRgbCameraInfo(depth_rect_camera_info);
+    calibration_data_.getDepthCameraInfo(ir_raw_camera_info);
+  };
+  if (!device_lost_)
+  {
+    read_camera_infos();
+  }
 
   const std::chrono::milliseconds firstFrameWaitTime = std::chrono::milliseconds(4 * 1000);
   const std::chrono::milliseconds regularFrameWaitTime = std::chrono::milliseconds(1000 * 5 / params_.fps);
@@ -1221,67 +1220,66 @@ void K4AROSDevice::framePublisherThread()
 
   while (running_ && rclcpp::ok())
   {
+    // Also set by the IMU thread
+    if (device_lost_)
+    {
+      if (!reconnectDevice())
+      {
+        return;
+      }
+      read_camera_infos();
+      last_device_reset_time_ = std::chrono::steady_clock::now();
+      count_not_get_capture_ = 0;
+      waitTime = firstFrameWaitTime;
+    }
+
     if (k4a_device_)
     {
       // Check for periodic device reset
       if (params_.reset_device_interval > 0)
       {
-        auto now = std::chrono::steady_clock::now();
-        auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(now - last_device_reset_time_).count();
+        const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::steady_clock::now() - last_device_reset_time_).count();
         if (elapsed >= params_.reset_device_interval)
         {
-          RCLCPP_INFO(this->get_logger(), "Periodic device reset triggered after %ld seconds", elapsed);
-          if (recreateDevice())
-          {
-            RCLCPP_INFO(this->get_logger(), "Periodic device reset completed successfully");
-            last_device_reset_time_ = std::chrono::steady_clock::now();
-            count_not_get_capture_ = 0;
-            waitTime = firstFrameWaitTime;
-            continue;  // Continue to next iteration with new device
-          }
-          else
-          {
-            RCLCPP_FATAL(this->get_logger(), "Periodic device reset failed: aborting...");
-            rclcpp::shutdown();
-            return;
-          }
+          reset_before_reconnect_ = true;
+          deviceFailed("periodic reset is due");
+          continue;
         }
       }
 
-      while (!k4a_device_.get_capture(&capture, waitTime))
+      try
       {
-        if (count_not_get_capture_ > 10)
+        if (!k4a_device_.get_capture(&capture, waitTime))
         {
-          RCLCPP_WARN(this->get_logger(), "Failed to poll cameras after %d attempts, attempting to recreate device...", count_not_get_capture_);
-          if (recreateDevice())
+          if (++count_not_get_capture_ > 11)
           {
-            RCLCPP_INFO(this->get_logger(), "Device recreated successfully, resuming capture...");
-            last_device_reset_time_ = std::chrono::steady_clock::now();
-            count_not_get_capture_ = 0;
-            waitTime = firstFrameWaitTime;
-            break;  // Break inner while to retry capture with new device
+            reset_before_reconnect_ = true;
+            deviceFailed("no captures");
           }
           else
           {
-            RCLCPP_FATAL(this->get_logger(), "Failed to recreate device: aborting...");
-            rclcpp::shutdown();
-            return;
+            RCLCPP_ERROR(this->get_logger(),"Failed to poll cameras: trying again...");
           }
+          continue;
         }
-        RCLCPP_ERROR(this->get_logger(),"Failed to poll cameras: trying again...");
-        count_not_get_capture_++;
-        continue;
-      }
 
-      // Publish the newest capture, not the oldest queued one. The SDK queues up to 7 synchronized
-      // captures (1.4 s at 5 fps). Taking one capture per cycle never drains captures that queued
-      // while an iteration took longer than a frame period (start-up, CPU load), so every frame was
-      // published that much too late for the rest of the run, while the IMU stayed on time.
-      k4a::capture newer_capture;
-      while (k4a_device_.get_capture(&newer_capture, std::chrono::milliseconds(0)))
+        // Publish the newest capture, not the oldest queued one. The SDK queues up to 7 synchronized
+        // captures (1.4 s at 5 fps). Taking one capture per cycle never drains captures that queued
+        // while an iteration took longer than a frame period (start-up, CPU load), so every frame was
+        // published that much too late for the rest of the run, while the IMU stayed on time.
+        k4a::capture newer_capture;
+        while (k4a_device_.get_capture(&newer_capture, std::chrono::milliseconds(0)))
+        {
+          capture = std::move(newer_capture);
+          skipped_captures++;
+        }
+      }
+      catch (const std::exception& e)
       {
-        capture = std::move(newer_capture);
-        skipped_captures++;
+        // The camera dropped off USB, or the USB controller died
+        deviceFailed(e.what());
+        continue;
       }
       if (skipped_captures > 0)
       {
@@ -1719,9 +1717,11 @@ void K4AROSDevice::imuPublisherThread()
 
   while (running_ && rclcpp::ok())
   {
-    // Skip device access during recreation
-    if (device_recreating_)
+    std::unique_lock<std::mutex> device_lock(k4a_device_mutex_);
+    // The frame publisher thread is about to replace the device
+    if (device_lost_)
     {
+      device_lock.unlock();
       loop_rate.sleep();
       continue;
     }
@@ -1733,7 +1733,16 @@ void K4AROSDevice::imuPublisherThread()
       bool read = false;
       do
       {
-        read = k4a_device_.get_imu_sample(&sample, std::chrono::milliseconds(0));
+        try
+        {
+          read = k4a_device_.get_imu_sample(&sample, std::chrono::milliseconds(0));
+        }
+        catch (const std::exception& e)
+        {
+          // Uncaught, this ended the whole process (AMRNAV-8835)
+          deviceFailed(e.what());
+          read = false;
+        }
 
         if (read)
         {
@@ -1819,6 +1828,7 @@ void K4AROSDevice::imuPublisherThread()
         }
       }
     }
+    device_lock.unlock();
     loop_rate.sleep();
   }
 }

@@ -99,8 +99,21 @@ class K4AROSDevice : public rclcpp::Node
 #endif
   void imuPublisherThread();
 
-  // Recreate the K4A device after poll failures
-  bool recreateDevice();
+  // Closes the device (also one that is gone from USB) and opens it again. With `reset` it is reset with
+  // AzureKinectFirmwareTool first. False, with the device closed, if it is not on USB or does not start.
+  bool recreateDevice(bool reset);
+
+  // recreateDevice() until it works. False if the node is being destroyed.
+  bool reconnectDevice();
+
+  // The device failed (exception of the SDK): the frame publisher thread reconnects it.
+  void deviceFailed(const char* what);
+
+  // The device sensor_sn, or the first one. Null if there is none.
+  k4a::device openDevice();
+
+  // Sleep that ends when the node is being destroyed
+  void interruptibleSleep(std::chrono::milliseconds duration);
 
   // Gets a timestap from one of the captures images
   std::chrono::microseconds getCaptureTimestamp(const k4a::capture& capture);
@@ -174,10 +187,17 @@ class K4AROSDevice : public rclcpp::Node
   std::chrono::nanoseconds device_to_realtime_offset_{0};
 
   // Thread control
-  volatile bool running_;
+  std::atomic_bool running_{false};
 
-  // Flag to signal device recreation is in progress (other threads should pause)
-  std::atomic_bool device_recreating_{false};
+  // Held by the IMU thread while it reads the device, and while the frame publisher thread (the only one that
+  // replaces the device) closes and reopens it
+  std::mutex k4a_device_mutex_;
+
+  // The device is gone or failed and must be reconnected
+  std::atomic_bool device_lost_{false};
+
+  // Reset the device before the next reconnect attempt: it is on USB, but silent or not starting
+  bool reset_before_reconnect_{false};
 
   int count_not_get_capture_{0};
 

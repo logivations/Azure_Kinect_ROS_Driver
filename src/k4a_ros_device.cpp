@@ -565,6 +565,8 @@ bool K4AROSDevice::recreateDevice(bool reset)
   if (k4a::device::get_installed_count() == 0)
   {
     RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 10000, "No Kinect on USB, waiting for it");
+    // It starts afresh when it is back
+    reset_before_reconnect_ = false;
     return false;
   }
 

@@ -1208,6 +1208,12 @@ void K4AROSDevice::framePublisherThread()
   const std::chrono::milliseconds regularFrameWaitTime = std::chrono::milliseconds(1000 * 5 / params_.fps);
   std::chrono::milliseconds waitTime = firstFrameWaitTime;
 
+  // Longer than the ~6 s the kernel needs to declare a hung USB controller dead: closing the camera before that
+  // blocks on every transfer, and kept the USB devices from being removed for 34 s (amr4, 2026-12-22). A camera
+  // that dropped off USB does not wait for this, reading it fails.
+  const std::chrono::seconds noCaptureTimeout(10);
+  auto last_capture_time = std::chrono::steady_clock::now();
+
   unsigned int skipped_captures = 0;
   auto last_skip_log_time = std::chrono::steady_clock::time_point{};
 
@@ -1234,7 +1240,7 @@ void K4AROSDevice::framePublisherThread()
       }
       read_camera_infos();
       last_device_reset_time_ = std::chrono::steady_clock::now();
-      count_not_get_capture_ = 0;
+      last_capture_time = std::chrono::steady_clock::now();
       waitTime = firstFrameWaitTime;
     }
 
@@ -1257,14 +1263,15 @@ void K4AROSDevice::framePublisherThread()
       {
         if (!k4a_device_.get_capture(&capture, waitTime))
         {
-          if (++count_not_get_capture_ > 11)
+          if (std::chrono::steady_clock::now() - last_capture_time > noCaptureTimeout)
           {
             reset_before_reconnect_ = true;
             deviceFailed("no captures");
           }
           else
           {
-            RCLCPP_ERROR(this->get_logger(),"Failed to poll cameras: trying again...");
+            RCLCPP_ERROR_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                                  "Failed to poll cameras: trying again...");
           }
           continue;
         }
@@ -1309,7 +1316,7 @@ void K4AROSDevice::framePublisherThread()
         updateTimestampOffset(capture.get_color_image().get_device_timestamp(),
                               capture.get_color_image().get_system_timestamp());
       }
-      count_not_get_capture_ = 0;
+      last_capture_time = std::chrono::steady_clock::now();
       waitTime = regularFrameWaitTime;
 
       if (decimate)

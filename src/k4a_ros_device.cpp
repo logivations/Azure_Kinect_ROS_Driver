@@ -540,6 +540,7 @@ bool K4AROSDevice::reconnectDevice()
       const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
       RCLCPP_INFO(this->get_logger(), "Kinect reconnected after %.1f s", elapsed.count());
       reset_before_reconnect_ = false;
+      failed_starts_ = 0;
       device_lost_ = false;
       return true;
     }
@@ -567,6 +568,7 @@ bool K4AROSDevice::recreateDevice(bool reset)
     RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 10000, "No Kinect on USB, waiting for it");
     // It starts afresh when it is back
     reset_before_reconnect_ = false;
+    failed_starts_ = 0;
     return false;
   }
 
@@ -594,7 +596,8 @@ bool K4AROSDevice::recreateDevice(bool reset)
     k4a_device_ = openDevice();
     if (!k4a_device_)
     {
-      reset_before_reconnect_ = true;
+      // Not all of its USB devices may be back yet
+      reset_before_reconnect_ = ++failed_starts_ >= 3;
       return false;
     }
     calibration_data_.initialize(k4a_device_, k4a_configuration.depth_mode, k4a_configuration.color_resolution, params_);
@@ -607,7 +610,7 @@ bool K4AROSDevice::recreateDevice(bool reset)
   {
     RCLCPP_ERROR(this->get_logger(), "Failed to restart the Kinect: %s", e.what());
     k4a_device_.close();
-    reset_before_reconnect_ = true;
+    reset_before_reconnect_ = ++failed_starts_ >= 3;
     return false;
   }
   return true;

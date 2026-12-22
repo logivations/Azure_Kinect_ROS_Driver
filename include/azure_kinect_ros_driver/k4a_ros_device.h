@@ -199,6 +199,9 @@ class K4AROSDevice : public rclcpp::Node
   // Reset the device before the next reconnect attempt: it is on USB, but silent or not starting
   bool reset_before_reconnect_{false};
 
+  // Reconnect attempts in a row that found the device but could not start it
+  int failed_starts_{0};
+
   int count_not_get_capture_{0};
 
   // Timestamp of last device reset for periodic reset feature
